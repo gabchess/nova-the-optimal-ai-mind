@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 SOURCES_SCHEMA = "nova-knowledge-sources/v1"
-ENGINE_VERSION = "2.0.0"
+ENGINE_VERSION = "2.0.1-fastrefresh"
 
 DEFAULT_EXTENSIONS = (".md", ".txt")
 MAX_FILE_BYTES = 2 * 1024 * 1024
@@ -350,6 +350,8 @@ def open_index(estate_root: Path) -> sqlite3.Connection:
                     body,
                     tokenize='unicode61'
                 );
+                CREATE INDEX IF NOT EXISTS chunks_path_idx ON chunks(path);
+                CREATE INDEX IF NOT EXISTS chunks_collection_idx ON chunks(collection_id);
                 """
             )
             break
@@ -360,6 +362,54 @@ def open_index(estate_root: Path) -> sqlite3.Connection:
             conn.close()
             raise
     return conn
+
+
+FTS_ROWID_VERSION = "2"
+
+
+def _fts_migrated(conn: sqlite3.Connection) -> bool:
+    """True when the marker is set and chunks and chunks_fts hold the same ids, keyed 1:1.
+
+    Three states each need a rebuild: a chunk with no FTS row, an FTS row with no
+    chunk, and a row keyed to a different chunk_id. Equal counts alone miss the
+    first two. One missing chunk plus one orphaned FTS row keeps the counts level,
+    and both rows pass a rowid <> chunk_id test. A later insert could then take the
+    orphaned rowid and abort every refresh of that collection.
+
+    Each NOT EXISTS is a rowid lookup on the FTS table, and only write
+    transactions call this check, so reads never pay for it. One pass over each
+    side costs about 0.6 s per 70k chunks, against 0.45 s for the count check.
+    """
+    row = conn.execute("SELECT value FROM meta WHERE key = 'fts_rowid_version'").fetchone()
+    if not row or row[0] != FTS_ROWID_VERSION:
+        return False
+    missing, drift = conn.execute(
+        "SELECT "
+        "EXISTS(SELECT 1 FROM chunks c "
+        "WHERE NOT EXISTS (SELECT 1 FROM chunks_fts f WHERE f.rowid = c.chunk_id)), "
+        "EXISTS(SELECT 1 FROM chunks_fts f "
+        "WHERE rowid <> chunk_id OR chunk_id IS NULL "
+        "OR NOT EXISTS (SELECT 1 FROM chunks c WHERE c.chunk_id = f.rowid))"
+    ).fetchone()
+    return not (missing or drift)
+
+
+def _ensure_fts_rowid(conn: sqlite3.Connection) -> None:
+    """Rebuild chunks_fts so rowid == chunk_id. Call only inside a write transaction.
+
+    Running under the caller's BEGIN IMMEDIATE means no 2.0.0 writer can change the
+    mapping between this check and the rowid-based deletes that follow.
+    """
+    if _fts_migrated(conn):
+        return
+    conn.execute("DELETE FROM chunks_fts")
+    conn.execute(
+        "INSERT INTO chunks_fts(rowid, chunk_id, collection_id, path, heading, body) "
+        "SELECT chunk_id, chunk_id, collection_id, path, heading, body FROM chunks"
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO meta VALUES ('fts_rowid_version', ?)", (FTS_ROWID_VERSION,)
+    )
 
 
 def _is_default_search(col: dict[str, Any]) -> bool:
@@ -473,6 +523,7 @@ def refresh_collections(
         try:
             conn.isolation_level = None
             conn.execute("BEGIN IMMEDIATE")
+            _ensure_fts_rowid(conn)
             meta_map = dict(conn.execute("SELECT key, value FROM meta").fetchall())
             now_epoch = time.time()
             for col in targets:
@@ -512,7 +563,7 @@ def refresh_collections(
                 for old_path in set(existing_rows) - set(disk_map):
                     cids = [r[0] for r in conn.execute("SELECT chunk_id FROM chunks WHERE path = ?", (old_path,)).fetchall()]
                     if cids:
-                        conn.executemany("DELETE FROM chunks_fts WHERE chunk_id = ?", [(x,) for x in cids])
+                        conn.executemany("DELETE FROM chunks_fts WHERE rowid = ?", [(x,) for x in cids])
                     conn.execute("DELETE FROM chunks WHERE path = ?", (old_path,))
                     conn.execute("DELETE FROM files WHERE path = ?", (old_path,))
                     removed += 1
@@ -545,7 +596,7 @@ def refresh_collections(
 
                     old_cids = [r[0] for r in conn.execute("SELECT chunk_id FROM chunks WHERE path = ?", (norm_path,)).fetchall()]
                     if old_cids:
-                        conn.executemany("DELETE FROM chunks_fts WHERE chunk_id = ?", [(x,) for x in old_cids])
+                        conn.executemany("DELETE FROM chunks_fts WHERE rowid = ?", [(x,) for x in old_cids])
                     conn.execute("DELETE FROM chunks WHERE path = ?", (norm_path,))
                     conn.execute(
                         "INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -557,8 +608,8 @@ def refresh_collections(
                             (norm_path, cid, ch["heading"], ch["start_line"], ch["end_line"], ch["body"]),
                         )
                         conn.execute(
-                            "INSERT INTO chunks_fts (chunk_id, collection_id, path, heading, body) VALUES (?, ?, ?, ?, ?)",
-                            (cur.lastrowid, cid, norm_path, ch["heading"], ch["body"]),
+                            "INSERT INTO chunks_fts (rowid, chunk_id, collection_id, path, heading, body) VALUES (?, ?, ?, ?, ?, ?)",
+                            (cur.lastrowid, cur.lastrowid, cid, norm_path, ch["heading"], ch["body"]),
                         )
                     indexed += 1
 
@@ -1011,12 +1062,23 @@ def cmd_remove_source(args: argparse.Namespace, estate_root: Path, cfg_path: Pat
     if removed:
         conn = open_index(estate_root)
         try:
-            cids = [r[0] for r in conn.execute("SELECT chunk_id FROM chunks WHERE collection_id = ?", (args.id,)).fetchall()]
-            if cids:
-                conn.executemany("DELETE FROM chunks_fts WHERE chunk_id = ?", [(x,) for x in cids])
-            conn.execute("DELETE FROM chunks WHERE collection_id = ?", (args.id,))
-            conn.execute("DELETE FROM files WHERE collection_id = ?", (args.id,))
-            conn.commit()
+            conn.isolation_level = None
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                _ensure_fts_rowid(conn)
+                cids = [r[0] for r in conn.execute("SELECT chunk_id FROM chunks WHERE collection_id = ?", (args.id,)).fetchall()]
+                if cids:
+                    conn.executemany("DELETE FROM chunks_fts WHERE rowid = ?", [(x,) for x in cids])
+                conn.execute("DELETE FROM chunks WHERE collection_id = ?", (args.id,))
+                conn.execute("DELETE FROM files WHERE collection_id = ?", (args.id,))
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                raise
         finally:
             conn.close()
     print(json.dumps({"schema": "nova-knowledge-remove-source/v1", "id": args.id, "removed": removed}, indent=2, ensure_ascii=False))
